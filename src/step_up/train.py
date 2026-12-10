@@ -5,17 +5,25 @@ The loop is deliberately minimal: it owns dataset construction, the model
 best-checkpoint saving, and TensorBoard logging. No HuggingFace Trainer, no
 accelerate — keeping the control flow legible while we're still iterating on
 the model.
+
+After every epoch the full training state (weights, optimizer, step, RNG, history)
+goes to ``<output_dir>/last.pt``. A run started on an output_dir that holds one
+continues from the next epoch, so a preempted or requeued job loses at most the
+epoch it was in.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import os
+import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import yaml
 from torch.utils.data import DataLoader, Subset
@@ -140,13 +148,33 @@ class TrainConfig:
 
 
 def _set_seed(seed: int) -> None:
-    import random
-
-    import numpy as np
-
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+
+def _rng_state() -> dict[str, Any]:
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+    }
+
+
+def _set_rng_state(state: dict[str, Any]) -> None:
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if state["cuda"] and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def _save_atomic(obj: Any, path: Path) -> None:
+    # A job killed mid-write must not leave a truncated checkpoint behind.
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
 
 
 def _move_batch_to_device(batch: dict[str, Any], device: str) -> dict[str, Any]:
@@ -359,8 +387,9 @@ def train(config: TrainConfig) -> dict[str, Any]:
     _set_seed(config.seed)
     out_dir = Path(config.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    config_dict = json.loads(json.dumps(config.__dict__, default=str))
     with open(out_dir / "config.json", "w") as f:
-        json.dump(config.__dict__, f, indent=2, default=str)
+        json.dump(config_dict, f, indent=2)
 
     dataset, train_set, val_set, test_set = build_splits(config)
     if len(train_set) == 0 or len(val_set) == 0:
@@ -428,8 +457,31 @@ def train(config: TrainConfig) -> dict[str, Any]:
     history: list[dict[str, float]] = []
     best_val = math.inf
     best_epoch: int | None = None
-    t0 = time.time()
-    for epoch in range(1, config.epochs + 1):
+    best_weights: dict[str, torch.Tensor] | None = None
+    start_epoch, elapsed_before = 1, 0.0
+    last_path = out_dir / "last.pt"
+    if last_path.exists():
+        state = torch.load(last_path, map_location="cpu", weights_only=False)
+        if state["config"] != config_dict:
+            raise ValueError(
+                f"{last_path} was written with a different config; delete it to start over"
+            )
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler_state = state["scheduler_state"]
+        history = state["history"]
+        best_val, best_epoch, best_weights = state["best_val"], state["best_epoch"], state["best"]
+        if best_weights is not None:
+            # best.pt may be newer than last.pt if the job died between the two writes.
+            _save_atomic(best_weights, out_dir / "best.pt")
+        _set_rng_state(state["rng"])
+        start_epoch, elapsed_before = state["epoch"] + 1, state["elapsed"]
+        print(
+            f"[resume] {last_path}: {state['epoch']}/{config.epochs} epochs done, continuing",
+            flush=True,
+        )
+    t0 = time.time() - elapsed_before
+    for epoch in range(start_epoch, config.epochs + 1):
         train_loss, train_dmae = _run_epoch(
             model,
             train_loader,
@@ -476,6 +528,23 @@ def train(config: TrainConfig) -> dict[str, Any]:
         if math.isfinite(val_dmae) and val_dmae < best_val:
             best_val, best_epoch = val_dmae, epoch
             torch.save(model.state_dict(), out_dir / "best.pt")
+            best_weights = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        _save_atomic(
+            {
+                "config": config_dict,
+                "epoch": epoch,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler_state": scheduler_state,
+                "history": history,
+                "best_val": best_val,
+                "best_epoch": best_epoch,
+                "best": best_weights,
+                "rng": _rng_state(),
+                "elapsed": time.time() - t0,
+            },
+            last_path,
+        )
     writer.close()
 
     with open(out_dir / "history.json", "w") as f:

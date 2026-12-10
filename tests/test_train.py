@@ -76,6 +76,37 @@ def test_train_fails_without_a_finite_validation_epoch(qm9_path, tmp_path, monke
     assert not (tmp_path / "run" / "test_metrics.json").exists()
 
 
+def test_interrupted_run_resumes_to_the_same_result(qm9_path, tmp_path, monkeypatch) -> None:
+    full = train(_tiny_config(qm9_path, tmp_path / "full", epochs=3))
+
+    real_run_epoch = train_module._run_epoch
+    calls = {"n": 0}
+
+    def killed_in_epoch_two(model, loader, optimizer, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:  # train, val of epoch 1, then die in epoch 2's training
+            raise KeyboardInterrupt
+        return real_run_epoch(model, loader, optimizer, *args, **kwargs)
+
+    config = _tiny_config(qm9_path, tmp_path / "resumed", epochs=3)
+    monkeypatch.setattr(train_module, "_run_epoch", killed_in_epoch_two)
+    with pytest.raises(KeyboardInterrupt):
+        train(config)
+    monkeypatch.setattr(train_module, "_run_epoch", real_run_epoch)
+    resumed = train(config)
+
+    assert [h["epoch"] for h in resumed["history"]] == [1, 2, 3]
+    for a, b in zip(full["history"], resumed["history"], strict=True):
+        assert a == pytest.approx(b)
+    assert resumed["test_dmae"] == pytest.approx(full["test_dmae"])
+
+    # Finished runs are not retrained, and a changed config is refused.
+    again = train(config)
+    assert again["test_dmae"] == pytest.approx(full["test_dmae"])
+    with pytest.raises(ValueError, match="different config"):
+        train(_tiny_config(qm9_path, tmp_path / "resumed", epochs=4))
+
+
 def test_lr_schedule_matches_the_paper_setting() -> None:
     """`linear` is HuggingFace's warmup-then-decay, which ReBind's script requests."""
     total, warmup, base = 100, 10, 9e-5
