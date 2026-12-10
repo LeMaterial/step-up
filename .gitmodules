@@ -4,3 +4,6 @@
 [submodule "external/GTMGC"]
 	path = external/GTMGC
 	url = https://github.com/Rich-XGK/GTMGC.git
+[submodule "external/TMCgen"]
+	path = external/TMCgen
+	url = https://github.com/digital-chemistry-laboratory/TMCgen.git
