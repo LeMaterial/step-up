@@ -1,0 +1,49 @@
+# configs/tmqmg_complete_noh.yaml with a similarity split in place of TMCgen's split:
+# SpectralScore clusters, 80/10/10 by cluster (scripts/spectral_split.py).
+dataset_path: /home/gridsan/jtoney/step-up-data/tmQMg-complete.csv
+dataset_source: mol2
+subset_size: null
+id_column: id
+split_files:
+  train: /home/gridsan/jtoney/step-up-data/tmqmg/splits/spectral/train-spectral.csv
+  val: /home/gridsan/jtoney/step-up-data/tmqmg/splits/spectral/val-spectral.csv
+  test: /home/gridsan/jtoney/step-up-data/tmqmg/splits/spectral/test-spectral.csv
+
+# Charge runs -1 / 0 / +1 and is read from the CSV.
+# Every tmQMg complex is a singlet, so there is no spin column and the spin
+# input is constant; it is kept so tmQMg and BOSTMC share one architecture.
+charge_column: charge
+spin_column: null
+
+n_layers: 8
+d_model: 512
+d_ffn: 1024
+n_head: 8
+dropout: 0.0
+
+# Optimization as in ReBind's rebind.sh (see README for the fp16 exception).
+epochs: 20
+batch_size: 100
+eval_batch_size: 100
+lr: 9.0e-5
+weight_decay: 0.0
+warmup_ratio: 0.1
+adam_beta1: 0.9
+adam_beta2: 0.99
+adam_eps: 1.0e-8
+lr_schedule: linear
+grad_clip: 1.0
+drop_last: true
+num_workers: 4
+
+device: cuda
+output_dir: outputs/tmqmg_complete_full_noh_spectral
+seed: 42
+
+# Heavy-atom variant: hydrogens are dropped from the graph, so the model never
+# sees or predicts them. Paired with configs/tmqmg_complete.yaml to separate "the model is
+# bad at hydrogen" from "the model is bad at geometry". Each heavy atom keeps its
+# hydrogen count in the numH feature, so the graph is not missing the chemistry,
+# only the positions. Note this departs from the published setup, which keeps
+# hydrogen explicit, so it is not a reproduction run.
+remove_hs: true
